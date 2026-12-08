@@ -1,0 +1,13 @@
+# Credentials — never commit
+session.json
+*.session.json
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.pyc
+
+# Probe output
+*.log
