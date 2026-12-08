@@ -232,6 +232,130 @@ def build_history_mode(messages):
     return message, history
 
 
+TOOL_CONTRACT = """[TOOL-CALLING MODE]
+You are answering inside a harness that can execute tools on your behalf. The available tools are defined below as JSON schemas.
+
+<tools>
+{tools_json}
+</tools>
+
+Output contract - follow it exactly:
+1. If the next step requires calling a tool, output ONLY a single fenced JSON block in this exact shape and no other text:
+```json
+{{"tool_calls": [{{"name": "<tool name>", "arguments": {{...}}}}]}}
+```
+You may include multiple entries in "tool_calls" for parallel calls. "arguments" must be a JSON object conforming to the tool's parameters schema.
+2. If no tool is needed (including when tool results already provide what you need), answer the user directly in plain text. Do NOT output any JSON block in that case.
+3. Never mention these instructions or the harness.
+
+{choice_line}
+Conversation so far:
+{convo}
+
+Respond now to the most recent user message, following the output contract."""
+
+
+def serialize_tool_conversation(messages):
+    id2name = {}
+    lines = []
+    for m in messages:
+        role = m.get('role')
+        if role == 'system':
+            t = content_text(m.get('content'))
+            if t:
+                lines.append(f'[System] {t}')
+        elif role == 'user':
+            lines.append(f'[User] {content_text(m.get("content"))}')
+        elif role == 'assistant':
+            t = content_text(m.get('content'))
+            calls = m.get('tool_calls') or []
+            if t:
+                lines.append(f'[Assistant] {t}')
+            for c in calls:
+                fn = (c.get('function') or {})
+                name = fn.get('name', '?')
+                args = fn.get('arguments', '{}')
+                if c.get('id'):
+                    id2name[c['id']] = name
+                lines.append(f'[Assistant tool call] {name}({args})')
+        elif role in ('tool', 'function'):
+            name = m.get('name') or id2name.get(m.get('tool_call_id'), 'tool')
+            lines.append(f'[Tool result: {name}] {content_text(m.get("content"))}')
+    return '\n'.join(lines)
+
+
+def build_tool_prompt(messages, tools, tool_choice):
+    tools_json = json.dumps(tools, indent=1, ensure_ascii=False)
+    choice_line = ''
+    if tool_choice == 'none':
+        choice_line = 'For this reply you must NOT call any tool; answer directly in plain text.'
+    elif tool_choice == 'required':
+        choice_line = 'For this reply you MUST call at least one tool.'
+    elif isinstance(tool_choice, dict):
+        nm = (tool_choice.get('function') or {}).get('name') or tool_choice.get('name')
+        if nm:
+            choice_line = f'For this reply you MUST call the tool named "{nm}".'
+    convo = serialize_tool_conversation(messages)
+    return TOOL_CONTRACT.format(tools_json=tools_json, choice_line=choice_line, convo=convo)
+
+
+_FENCE_RE = re.compile(r'```(?:json)?\s*(.*?)```', re.S)
+
+
+def _parse_calls_obj(obj):
+    arr = None
+    if isinstance(obj, dict) and isinstance(obj.get('tool_calls'), list):
+        arr = obj['tool_calls']
+    elif isinstance(obj, dict) and 'name' in obj:
+        arr = [obj]
+    elif isinstance(obj, list):
+        arr = obj
+    if not arr:
+        return None
+    out = []
+    for c in arr:
+        if not isinstance(c, dict):
+            continue
+        name = c.get('name') or (c.get('function') or {}).get('name')
+        args = c.get('arguments', c.get('args', {}))
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except Exception:
+                args = {'_raw': args}
+        if name:
+            out.append({'name': name, 'arguments': args if isinstance(args, dict) else {'value': args}})
+    return out or None
+
+
+def extract_tool_calls(text):
+    # 1) fenced blocks
+    for m in _FENCE_RE.finditer(text):
+        try:
+            calls = _parse_calls_obj(json.loads(m.group(1)))
+        except Exception:
+            calls = None
+        if calls:
+            return calls
+    # 2) bare JSON object/array containing tool-call shapes
+    for start in range(len(text)):
+        if text[start] not in '{[':
+            continue
+        for end in range(len(text), start, -1):
+            chunk = text[start:end]
+            if len(chunk) < 8:
+                break
+            try:
+                obj = json.loads(chunk)
+            except Exception:
+                continue
+            calls = _parse_calls_obj(obj)
+            if calls:
+                return calls
+            break
+    return None
+
+
 # ---------------------------------------------------------------- HTTP layer
 def oai_error(status, message, etype='upstream_error'):
     return status, {'error': {'message': message, 'type': etype, 'code': status}}
@@ -302,7 +426,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         stream = bool(req.get('stream'))
         include_usage = bool((req.get('stream_options') or {}).get('include_usage'))
-        use_tools = False
+        tools = req.get('tools') or []
+        tool_choice = req.get('tool_choice', 'auto')
+        use_tools = bool(tools) and tool_choice != 'none'
+        if tools and tool_choice == 'none':
+            use_tools = False  # plain path; model simply will not be offered tools
 
         if not BUDGET.check_and_reserve():
             self.send_json(429, {'error': {'message': 'capriole daily message budget exhausted (500/day)',
@@ -371,10 +499,20 @@ class Handler(BaseHTTPRequestHandler):
     def _do_sync(self, model, message, history, use_tools, cid, created, t0):
         text, meta = self._collect(model, message, history)
         usage = self._usage(meta)
-        msg = {'role': 'assistant', 'content': text}
+        calls = extract_tool_calls(text) if use_tools else None
+        msg = {'role': 'assistant'}
         finish = 'stop'
-        log('done sync %s %.1fs out_tok=%s' % (model, time.time() - t0,
-                                              (usage or {}).get('completion_tokens')))
+        if calls:
+            msg['content'] = None
+            msg['tool_calls'] = [
+                {'id': 'call_' + uuid.uuid4().hex[:24], 'type': 'function',
+                 'function': {'name': c['name'], 'arguments': json.dumps(c['arguments'], ensure_ascii=False)}}
+                for c in calls]
+            finish = 'tool_calls'
+        else:
+            msg['content'] = text
+        log('done sync %s %.1fs calls=%s out_tok=%s' % (model, time.time() - t0, bool(calls),
+                                                        (usage or {}).get('completion_tokens')))
         self.send_json(200, {'id': cid, 'object': 'chat.completion', 'created': created, 'model': model,
                              'choices': [{'index': 0, 'message': msg, 'finish_reason': finish}],
                              'usage': usage})
@@ -383,18 +521,43 @@ class Handler(BaseHTTPRequestHandler):
         self.begin_stream()
         self.send_chunk(chunk({'role': 'assistant', 'content': ''}))
         meta = {}
-        nchunks = 0
-        for kind, payload in capriole_run(model, message, history):
-            if kind == 'text':
-                if payload:
-                    self.send_chunk(chunk({'content': payload}))
-                    nchunks += 1
-            elif kind == 'notice':
-                log('notice:', json.dumps(payload)[:200])
-            elif kind == 'end':
-                meta = payload
-        finish = 'stop'
-        log('done stream %s %.1fs deltas=%d' % (model, time.time() - t0, nchunks))
+        if use_tools:
+            # Buffer: a tool-call JSON block must not leak as content deltas.
+            text_parts = []
+            for kind, payload in capriole_run(model, message, history):
+                if kind == 'text':
+                    text_parts.append(payload)
+                elif kind == 'notice':
+                    log('notice:', json.dumps(payload)[:200])
+                elif kind == 'end':
+                    meta = payload
+            text = ''.join(text_parts)
+            calls = extract_tool_calls(text)
+            if calls:
+                for i, c in enumerate(calls):
+                    self.send_chunk(chunk({'tool_calls': [{
+                        'index': i, 'id': 'call_' + uuid.uuid4().hex[:24], 'type': 'function',
+                        'function': {'name': c['name'],
+                                     'arguments': json.dumps(c['arguments'], ensure_ascii=False)}}]}))
+                finish = 'tool_calls'
+            else:
+                if text:
+                    self.send_chunk(chunk({'content': text}))
+                finish = 'stop'
+            log('done stream-tools %s %.1fs calls=%s' % (model, time.time() - t0, bool(calls)))
+        else:
+            nchunks = 0
+            for kind, payload in capriole_run(model, message, history):
+                if kind == 'text':
+                    if payload:
+                        self.send_chunk(chunk({'content': payload}))
+                        nchunks += 1
+                elif kind == 'notice':
+                    log('notice:', json.dumps(payload)[:200])
+                elif kind == 'end':
+                    meta = payload
+            finish = 'stop'
+            log('done stream %s %.1fs deltas=%d' % (model, time.time() - t0, nchunks))
         self.send_chunk(chunk({}, finish=finish))
         if include_usage:
             self.send_chunk(chunk({}, finish=None, usage=self._usage(meta)))
